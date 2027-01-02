@@ -1370,6 +1370,43 @@ def _session_tokens_match(request: Request, tokens: Sequence[int], hit: int) -> 
     return list(request.all_token_ids)[:hit] == list(tokens[:hit])
 
 
+MMSig = tuple[tuple[int, int, str], ...]
+
+
+def _mm_sig(request: Request, end: int | None = None) -> MMSig:
+    """Multimodal span signature ``((offset, length, identifier), ...)`` for prefix checks."""
+    feats = getattr(request, "mm_features", None)
+    if not feats:
+        return ()
+    if end is None:
+        return tuple((f.mm_position.offset, f.mm_position.length, f.identifier) for f in feats)
+    return tuple(
+        (f.mm_position.offset, f.mm_position.length, f.identifier)
+        for f in feats
+        if f.mm_position.offset < end
+    )
+
+
+def _mm_prefix_match(req_sig: MMSig, saved_sig: MMSig, hit: int) -> bool:
+    """Every multimodal span before ``hit`` matches identically and ends at or before ``hit``."""
+    a = tuple(item for item in req_sig if item[0] < hit)
+    b = tuple(item for item in saved_sig if item[0] < hit)
+    if a != b:
+        return False
+    return all(offset + length <= hit for offset, length, _ in a)
+
+
+def _mm_overlaps(request: Request, start: int, end: int) -> bool:
+    feats = getattr(request, "mm_features", None)
+    if not feats or start >= end:
+        return False
+    for feat in feats:
+        pos = feat.mm_position
+        if pos.offset < end and pos.offset + pos.length > start:
+            return True
+    return False
+
+
 class V41SlotTable:
     """Which running request owns which slot, plus one session record per slot.
 
@@ -1416,6 +1453,7 @@ class V41SlotTable:
         ]
         # Per slot: the prompt its snapshot ends (None with rings[k].snap_end -1).
         self.snap_tokens: list[list[int] | None] = [None] * num_slots
+        self.snap_mm: list[MMSig | None] = [None] * num_slots
         # Per slot: the prompt length of records[k] (None with it).
         self.record_prompt: list[int | None] = [None] * num_slots
         # Running requests by id (their scheduled forwards move the rings).
@@ -1439,6 +1477,7 @@ class V41SlotTable:
         # Per slot: (all token ids, num computed tokens) of the last request
         # freed from it, like KVCacheManager._v41_last for one request.
         self.records: list[tuple[list[int], int] | None] = [None] * num_slots
+        self.record_mm: list[MMSig] = [()] * num_slots
         # Request id -> the free slot its admitted session hit continues.
         self.matched: dict[str, int] = {}
         # Per slot: when it was last freed (a count of releases). A fresh
@@ -1475,6 +1514,8 @@ class V41SlotTable:
                 # A request that ended before the previous one's end left rows
                 # of the previous one in the ring rows before this hit.
                 continue
+            if not _mm_prefix_match(_mm_sig(request), self.record_mm[slot], hit):
+                continue
             if _session_tokens_match(request, tokens, hit):
                 self.matched[request.request_id] = slot
                 return True
@@ -1486,6 +1527,7 @@ class V41SlotTable:
         if not self.snapshot_hits:
             return 0
         tokens = _tokens_of(request)
+        req_mm = _mm_sig(request)
         for slot in self.free_slots():
             prompt = self.snap_tokens[slot]
             if prompt is None:
@@ -1500,6 +1542,9 @@ class V41SlotTable:
                 ring.snap_end,
             )
             if verdict is SnapshotVerdict.HIT:
+                snap_mm = self.snap_mm[slot] or ()
+                if not _mm_prefix_match(req_mm, snap_mm, hit):
+                    continue
                 self.matched[request.request_id] = slot
                 self.snap_matched[request.request_id] = slot
                 return hit
@@ -1515,6 +1560,8 @@ class V41SlotTable:
         """VLLM_V41_STORE, where today's decision is cold: the store's lookup
         (and its check, for an entry with a piece on disk). A hit is kept on
         the request for the scheduler (external tokens) and NewRequestData."""
+        if getattr(request, "mm_features", None):
+            return  # token-only store does not key on multimodal hashes
         req_id = request.request_id
         params = request.sampling_params
         if not store_request(params.extra_args if params is not None else None).read:
@@ -1555,7 +1602,8 @@ class V41SlotTable:
         request.v41_read_from = ring.begins if ring.goes_on else None
         if ended:
             self.snap_tokens[slot] = _tokens_of(request, request.num_prompt_tokens)
-            if self.store is not None:
+            self.snap_mm[slot] = _mm_sig(request, request.num_prompt_tokens)
+            if self.store is not None and not getattr(request, "mm_features", None):
                 # VLLM_V41_STORE: the forward ends the prompt: save it (
                 # as a pinned entry when the request carries a pin key).
                 params = request.sampling_params
@@ -1642,6 +1690,7 @@ class V41SlotTable:
             self.rings[slot].start(request.num_computed_tokens)
             if self.rings[slot].snap_end < 0:
                 self.snap_tokens[slot] = None
+                self.snap_mm[slot] = None
             self.requests[req_id] = request
             if self.snap_matched.pop(req_id, None) is not None:
                 self.snapshot_admitted.add(req_id)
@@ -1666,7 +1715,7 @@ class V41SlotTable:
         for prompt log-probabilities is never skipped (prefill_skip.py): its
         rings are not a cold read's. A reference read (v41_store_read=skip)
         leaves no marks."""
-        if self.marks is None:
+        if self.marks is None or getattr(request, "mm_features", None):
             return
         params = request.sampling_params
         if params is None or (
@@ -1694,6 +1743,7 @@ class V41SlotTable:
         else:
             self.rings[slot].start_store(restore.at, restore.ring_lo, restore.prompt_end)
         self.snap_tokens[slot] = None
+        self.snap_mm[slot] = None
         # The slot's record stays until the release, as for a fresh prefill: no
         # hit can take it while the slot is busy, and the release reports it as
         # overwritten in the prefix log's history.
@@ -1744,10 +1794,12 @@ class V41SlotTable:
                 _tokens_of(request),
                 request.num_computed_tokens,
             )
+            self.record_mm[slot] = _mm_sig(request)
             if self.snapshot_hits:
                 self.record_prompt[slot] = request.num_prompt_tokens
         else:
             self.records[slot] = None
+            self.record_mm[slot] = ()
             if self.snapshot_hits:
                 self.record_prompt[slot] = None
 
@@ -2639,9 +2691,13 @@ class V41SchedulerMultiSeq:
 
     def _known(self, request: Request) -> int:
         """VLLM_V41_RAM_KNOWN for ``request``. One that asks for its prompt's log-probabilities is read as ever: they are counted from
-        every row of a step."""
+        every row of a step. Multimodal spans in the last ``known`` rows also run eager chunks."""
         params = request.sampling_params
-        return 0 if params is not None and params.prompt_logprobs is not None else self.known
+        if params is not None and params.prompt_logprobs is not None:
+            return 0
+        if self.known and _mm_overlaps(request, max(0, request.num_tokens - self.known), request.num_tokens):
+            return 0
+        return self.known
 
     def admits(self) -> bool:
         """VLLM_V41_READ_HALF, VLLM_V41_RAM_SWEEP: whether the step just chosen admits a waiting request and nothing limits its rows."""
@@ -2660,6 +2716,7 @@ class V41SchedulerMultiSeq:
             or request.num_output_tokens != 0
             or request.num_tokens != request.num_prompt_tokens
             or (params is not None and params.prompt_logprobs is not None)
+            or _mm_overlaps(request, computed, computed + plan.STEP)
         ):
             return 0
         left = request.num_tokens - computed

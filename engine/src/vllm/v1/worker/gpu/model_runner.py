@@ -2099,6 +2099,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.req_states,
             )
         )
+        # VLLM_V41_VISION: multimodal steps carry inputs_embeds and bias_vl masks
+        # and execute eagerly so FULL CUDA graphs stay pure input_ids.
+        mm_eager = (
+            not dummy_run
+            and isinstance(self.model_state, DeepseekV41ModelState)
+            and self.model_state.supports_mm_inputs
+            and self.model_state.has_mm_tokens(scheduler_output, self.req_states)
+        )
         # VLLM_V41_TWICE: a round that thinks twice has a graph for six rows only.
         twice_eager = (
             not dummy_run
@@ -2118,7 +2126,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             uniform_tok_count,
             self.dp_size,
             self.dp_rank,
-            need_eager=is_profile or skip_compiled or group_eager or opens_text or twice_eager,
+            need_eager=(
+                is_profile
+                or skip_compiled
+                or group_eager
+                or opens_text
+                or mm_eager
+                or twice_eager
+            ),
         )
         asked_desc = batch_desc
         if halves is not None and batch_desc.cg_mode != CUDAGraphMode.NONE:
@@ -2265,7 +2280,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
 
         inputs_embeds = None
-        if self.supports_mm_inputs and self.is_first_pp_rank:
+        if (
+            self.supports_mm_inputs
+            and self.is_first_pp_rank
+            and not (dummy_run and isinstance(self.model_state, DeepseekV41ModelState))
+        ):
             # Run MM encoder (if needed) and get multimodal embeddings.
             # Only first PP rank prepares multimodal embeddings.
             # NOTE(woosuk): We must call get_mm_embeddings even during dummy runs

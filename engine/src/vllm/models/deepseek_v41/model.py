@@ -60,13 +60,16 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 from vllm.model_executor.models.interfaces import (
     EagleModelMixin,
     SupportsEagle3,
+    SupportsMultiModal,
     SupportsPP,
 )
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
     PPMissingLayer,
+    _merge_multimodal_embeddings,
     maybe_prefix,
 )
+from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.models.deepseek_v41 import dense_tm, draft_context, hc_quarter, last_rows, prompt_cache
 from vllm.models.deepseek_v41.activations import swiglu
@@ -135,6 +138,15 @@ from .quant_rope import apply_rope, attention_qdq, rope_table
 from .run_ahead import HandedTensors
 from .start_side import DECODE_ROWS, StartSide
 from .step_rope import STEP_ROWS, StepRope, turn
+from .vision import (
+    IMAGE_PLACEHOLDER,
+    DeepseekV41DummyInputsBuilder,
+    DeepseekV41MultiModalProcessor,
+    DeepseekV41ProcessingInfo,
+    DeepseekV41VisionTower,
+    V41VisionConfig,
+    load_bias_vl,
+)
 from vllm.logger import init_logger
 
 if TYPE_CHECKING:
@@ -989,6 +1001,7 @@ class V41Gate(nn.Module):
             torch.empty(config.n_routed_experts, dtype=torch.float32),
             requires_grad=False,
         )
+        self.register_buffer("bias_vl", None, persistent=False)
         self.temperature = getattr(config, "gate_temp", 1.0)
         if envs.VLLM_V41_SLIM_ROUTE6:
             from vllm.model_executor.kernels import v41slimr_bind
@@ -1018,6 +1031,7 @@ class V41MoE(nn.Module):
     routed = None  # six_rows.partials: around one call, the experts its own router chose
     published_bias = None  # non_bos_guard.bind: the gate's bias before experts were closed in it
     scores = None  # VLLM_V41_WIRES: the router's scores still on their way, a Flight
+    _is_mm: torch.Tensor | None = None  # VLLM_V41_VISION: active step's image-token mask for FusedMoE callback
 
     def __init__(self, vllm_config, prefix):
         super().__init__()
@@ -1044,7 +1058,16 @@ class V41MoE(nn.Module):
             self, "gate_proj", "down_proj", "up_proj", c.n_routed_experts
         )
 
-    def _route(self, hidden_states, gating_output, topk, renormalize, bias=None, into=None):
+    def _route(
+        self,
+        hidden_states,
+        gating_output,
+        topk,
+        renormalize,
+        bias=None,
+        into=None,
+        is_mm=None,
+    ):
         del hidden_states, renormalize
         if _WIRES and self.scores is not None:  # they came in under the shared expert, which runs first
             scores, self.scores = self.scores, None
@@ -1052,6 +1075,10 @@ class V41MoE(nn.Module):
         if self.routed is not None:
             return self.routed.weights, self.routed.experts
         bias = self.gate.bias if bias is None else bias
+        mm = self._is_mm if is_mm is None else is_mm
+        bias_vl = self.gate.bias_vl if mm is not None else None
+        if mm is not None and bias_vl is None:
+            raise RuntimeError("V4.1 multimodal routing requires gate.bias_vl (VLLM_V41_VISION)")
         if _ROUTER_FUSED and gating_output.is_cuda:
             # The lossy decode prune runs inside the router kernel (no launch).
             rule = active_rule(self, gating_output.shape[0])
@@ -1059,7 +1086,7 @@ class V41MoE(nn.Module):
                 raise RuntimeError("VLLM_V41_PRUNE_* excludes VLLM_V41_PRED_STATS")
             routed = route_topk(
                 gating_output.float(), bias, topk, self.scale, prune=rule,
-                live=self.live, into=into,
+                live=self.live, into=into, bias_vl=bias_vl, is_mm=mm,
             )
             if _SKIP_SUBST:
                 stash_router(gating_output.float(), bias, self.scale)
@@ -1069,14 +1096,19 @@ class V41MoE(nn.Module):
         if into is not None:
             raise RuntimeError("only the fused router writes the routes into a place of the caller's")
         scores = F.softplus(gating_output).sqrt()
-        indices = (scores + bias).topk(topk, dim=-1).indices
+        effective_bias = (
+            torch.where(mm.unsqueeze(-1), bias_vl, bias)
+            if mm is not None and bias_vl is not None
+            else bias
+        )
+        indices = (scores + effective_bias).topk(topk, dim=-1).indices
         probabilities = scores.gather(1, indices)
         probabilities = probabilities / (probabilities.sum(-1, keepdim=True) + 1e-20)
         return route_hook(
             self, (probabilities * self.scale).contiguous(), indices, self.scale
         )
 
-    def _own_routes(self, x):
+    def _own_routes(self, x, is_mm=None):
         """VLLM_V41_TURN_GATE: every row's experts, each card having routed its
         own quarter; None where the whole router runs on every card."""
         if self.routed is not None:
@@ -1088,13 +1120,20 @@ class V41MoE(nn.Module):
         rows, (logits,) = local
         if self.gate.temperature != 1.0:
             logits = logits / self.gate.temperature
+        is_mm_part = None if is_mm is None else is_mm[rows.part]
         own = turn_gate.side_by_side(2, rows.width, self.experts.top_k, torch.int32, x.device)
         if _TURN_GATE_LEAN:
             place = own[:, : len(logits)]
-            self._route(None, logits, self.experts.top_k, True, into=(place[0].view(torch.float32), place[1]))
+            self._route(
+                None, logits, self.experts.top_k, True,
+                into=(place[0].view(torch.float32), place[1]),
+                is_mm=is_mm_part,
+            )
             id_type = torch.int32
         else:
-            weights, ids = self._route(None, logits, self.experts.top_k, True)
+            weights, ids = self._route(
+                None, logits, self.experts.top_k, True, is_mm=is_mm_part
+            )
             own[0, : len(weights)].copy_(weights.view(torch.int32))
             own[1, : len(ids)].copy_(ids)
             id_type = ids.dtype
@@ -1103,7 +1142,7 @@ class V41MoE(nn.Module):
         )
         return weights.view(torch.float32), chosen.to(id_type)
 
-    def forward(self, x, opens=False):
+    def forward(self, x, opens=False, is_mm=None):
         logits = None
         if isinstance(x, _ComingRows):
             if x.rows.tokens == 4092 and not opens:  # as _gate_projection splits
@@ -1112,13 +1151,17 @@ class V41MoE(nn.Module):
             else:
                 x = x.flight.arrive()
         if opens and self.published_bias is not None:
-            return non_bos_guard.open_first_row(self, x)
+            return non_bos_guard.open_first_row(self, x, is_mm=is_mm)
         # A drafter layer routes to three experts and never sees a prompt here.
         if _FFN_SUM and self.experts.top_k == 6 and _sums_through_nccl(x):
-            return self._prompt(x, logits)
+            return self._prompt(x, logits, is_mm=is_mm)
         if logits is not None:  # a chunk's, still on their way
-            return self.experts(hidden_states=x, router_logits=logits)
-        own = self._own_routes(x) if _TURN_GATE else None
+            self._is_mm = is_mm
+            try:
+                return self.experts(hidden_states=x, router_logits=logits)
+            finally:
+                self._is_mm = None
+        own = self._own_routes(x, is_mm=is_mm) if _TURN_GATE else None
         if own is not None:
             # The runner carries the scores to _route, which hands out these.
             self.routed = non_bos_guard.Chosen(*own)
@@ -1126,17 +1169,25 @@ class V41MoE(nn.Module):
                 return self.experts(hidden_states=x, router_logits=self.routed.weights)
             finally:
                 self.routed = None
-        with six_rows.scores(self, x) as logits:
-            return self.experts(hidden_states=x, router_logits=logits)
+        self._is_mm = is_mm
+        try:
+            with six_rows.scores(self, x) as logits:
+                return self.experts(hidden_states=x, router_logits=logits)
+        finally:
+            self._is_mm = None
 
-    def routes(self, x: torch.Tensor, opens: bool = False) -> non_bos_guard.Chosen:
+    def routes(
+        self, x: torch.Tensor, opens: bool = False, is_mm: torch.Tensor | None = None
+    ) -> non_bos_guard.Chosen:
         """VLLM_V41_RAM_SWEEP: what ``forward`` would route these rows to, and nothing computed yet; ``routed_to`` goes on from there."""
         if isinstance(x, _ComingRows) or _FFN_SUM:
             raise RuntimeError("the routes of a chunk alone need its rows here, and no VLLM_V41_FFN_SUM")
         if opens and self.published_bias is not None:
-            return non_bos_guard.first_row_opened(self, x)
-        own = self._own_routes(x) if _TURN_GATE else None
-        return non_bos_guard.Chosen(*(own if own is not None else self._route(x, self.gate(x), self.experts.top_k, True)))
+            return non_bos_guard.first_row_opened(self, x, is_mm=is_mm)
+        own = self._own_routes(x, is_mm=is_mm) if _TURN_GATE else None
+        return non_bos_guard.Chosen(
+            *(own if own is not None else self._route(x, self.gate(x), self.experts.top_k, True, is_mm=is_mm))
+        )
 
     def routed_to(self, x: torch.Tensor, chosen: non_bos_guard.Chosen) -> torch.Tensor:
         """``forward`` with the routes that ``routes`` gave."""
@@ -1146,18 +1197,18 @@ class V41MoE(nn.Module):
         finally:
             self.routed = None
 
-    def _prompt(self, x, logits=None):
+    def _prompt(self, x, logits=None, is_mm=None):
         """VLLM_V41_FFN_SUM: the runner's steps on a prompt chunk, in its order,
         except that the routed sum adds the shared expert's output itself."""
         native = self.experts.quant_method.native_moe
         if native is None:
             raise RuntimeError("VLLM_V41_FFN_SUM needs the native NVFP4 experts")
         # VLLM_V41_WIRES has them on their way already
-        routes = self._own_routes(x) if _TURN_GATE and logits is None else None
+        routes = self._own_routes(x, is_mm=is_mm) if _TURN_GATE and logits is None else None
         if routes is None and logits is None:
             logits = self.gate(x)
         shared = self.shared_experts(x)
-        weights, ids = routes or self._route(x, logits, self.experts.top_k, True)
+        weights, ids = routes or self._route(x, logits, self.experts.top_k, True, is_mm=is_mm)
         partial = native.forward_prefill(
             x, ids.to(torch.int32).contiguous(), weights.contiguous(), shared=shared
         )
@@ -2331,7 +2382,7 @@ class V41Block(nn.Module):
             else None
         )
 
-    def forward(self, x, positions, previous_pre, table):
+    def forward(self, x, positions, previous_pre, table, is_mm=None):
         pre, post, comb = hc_mixes(
             x, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base
         )
@@ -2341,7 +2392,7 @@ class V41Block(nn.Module):
             x, self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base
         )
         inputs = collapse_hc(x, pre, self.ffn_norm.weight)
-        return expand_hc(self.ffn(inputs), x, post, comb), next_pre
+        return expand_hc(self.ffn(inputs, is_mm=is_mm), x, post, comb), next_pre
 
 
 def v41_stage_plan(config) -> StagePlan:
@@ -2402,6 +2453,9 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
     arrives6: "Early6Take | None" = None
     # VLLM_V41_NON_BOS_GUARD (opens_text_bind): row 0 of this forward begins a text.
     _v41_opens_text = False
+    # VLLM_V41_VISION (is_mm_bind): bool [tokens] image-token mask for this forward (or None).
+    _v41_is_mm: torch.Tensor | None = None
+    _v41_engram_valid: torch.Tensor | None = None
     # VLLM_V41_PP_ROUND_AS (_init_round_as): this stage's own two cuts.
     _v41_enters_inside = _v41_leaves_inside = False
     # Layers inside this stage that were a cut there: the step into them keeps that form.
@@ -2722,8 +2776,12 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
         self, input_ids, positions, inputs_embeds=None, intermediate_tensors=None
     ):
         if self.read_half is not None and self.read_half.bound is not None:
+            if inputs_embeds is not None or self._v41_is_mm is not None:
+                raise RuntimeError("VLLM_V41_READ_HALF cannot run on a multimodal step")
             return self.read_half.forward(input_ids, positions, intermediate_tensors)
         if self.sweep is not None and self.sweep.bound is not None:
+            if inputs_embeds is not None or self._v41_is_mm is not None:
+                raise RuntimeError("VLLM_V41_RAM_SWEEP cannot run on a multimodal step")
             return self.sweep.forward(input_ids, positions)
         if multi_rows.current() is not None:
             result = self._forward_group(
@@ -2775,6 +2833,19 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
             self.borrow_matrices()
         valid = metadata.slot_mapping[:tokens] >= 0 if metadata is not None else None
         anchor.shared.valid = valid
+        mm_mask = self._v41_is_mm
+        if mm_mask is not None:
+            if mm_mask.shape != (tokens,) or mm_mask.dtype != torch.bool:
+                raise RuntimeError(
+                    f"VLLM_V41_VISION: expected bool [{tokens}] is_mm mask, "
+                    f"got {mm_mask.dtype} {list(mm_mask.shape)}"
+                )
+        engram_valid = (
+            valid
+            if (valid is None or mm_mask is None)
+            else (valid & ~mm_mask)
+        )
+        self._v41_engram_valid = engram_valid
         anchor.shared.export = anchor.shared.pools = None
         anchor.shared.angles = None
         if self.step_rope is not None and tokens <= STEP_ROWS:
@@ -2786,13 +2857,13 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
         few = (
             self.engram_io.few
             if self.engram_io is not None and tokens <= open6.ROWS
-            and metadata is not None and inputs_embeds is None
+            and metadata is not None and inputs_embeds is None and mm_mask is None
             else None
         )
         opened = None
         if few is not None:
             opened = few.start(
-                self.hash_state, input_ids, positions, valid, metadata.is_prefilling[:1],
+                self.hash_state, input_ids, positions, engram_valid, metadata.is_prefilling[:1],
                 open6.Pending(self.pending_length, self.pending_position, self.pending_prefill),
             )
             if envs.VLLM_V41_ENGRAM_BESIDE and torch.cuda.is_current_stream_capturing():
@@ -2806,7 +2877,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                         and self.engram_io is not None
                         and self.engram_io.runtime is not None
                     )
-                    hashes = self.hash_state(input_ids, positions, valid)
+                    hashes = self.hash_state(input_ids, positions, engram_valid)
                     self.engram_io.runtime.prefetch(hashes)
                 # Every stage: the first commits from these, the last clips its
                 # samples with them (output_budget).
@@ -2856,7 +2927,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
             result = self.twice.round(hidden, positions, pre, auxiliary)
         elif _HC_FUSED:
             result = yield from self._fused_parts(
-                hidden, positions, pre, metadata, valid, auxiliary, halves, reading
+                hidden, positions, pre, metadata, engram_valid, auxiliary, halves, reading
             )
             if reading is not None:
                 assert self.twice is not None
@@ -2864,9 +2935,10 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
             _join_expert_writebacks()
         else:
             result = self._forward_reference(
-                hidden, positions, pre, metadata, valid, auxiliary
+                hidden, positions, pre, metadata, engram_valid, auxiliary
             )
             _join_expert_writebacks()
+        self._v41_engram_valid = None
         anchor.shared.pools = None  # up to 16 MiB; nothing behind the layers reads them
         anchor.shared.topk = None  # 2 KiB a row, up to 8 MiB; the next step's first index layer makes its own
         if side is not None:
@@ -3138,12 +3210,17 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
             # onto the residual here, by the call that layer itself makes when
             # it is on this stage (the second lookup of the forward, after
             # layer 1's). A profile forward (no metadata) hashed nothing.
+            engram_valid = (
+                self._v41_engram_valid
+                if self._v41_engram_valid is not None
+                else self._v41_shared.valid
+            )
             if edges is not None:
                 hidden = self.tail_engram(
-                    hidden, self.engram_io, self._v41_shared.valid, edges
+                    hidden, self.engram_io, engram_valid, edges
                 )
             else:
-                hidden = self.tail_engram(hidden, self.engram_io, self._v41_shared.valid)
+                hidden = self.tail_engram(hidden, self.engram_io, engram_valid)
         if edges is not None:
             hidden = edges.complete(hidden)
         tensors = {"hidden": hidden, "pre": pre.contiguous()}
@@ -3249,7 +3326,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
             if i in self.aux_hidden_state_layers:
                 auxiliary.append(hidden.mean(1).mul_(2.0**-6).half())
             table = self.compressed_rope if layer.attn.ratio else self.window_rope
-            hidden, pre = layer(hidden, positions, pre, table)
+            hidden, pre = layer(hidden, positions, pre, table, is_mm=self._v41_is_mm)
             if self._stage_boundary(i):
                 handed = self._hand_off(i, hidden, pre)
                 if handed is not None:
@@ -3276,6 +3353,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
         start, end = self.start_layer, self.end_layer
         skip = getattr(self, "_v41_skip_layer", None)
         opens = self._v41_opens_text
+        mm_mask = self._v41_is_mm
         rows = None
         if (
             _GRAPH_SETTINGS and tokens == 6 and skip is None
@@ -3436,6 +3514,8 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
             if gives < here:
                 y = layer.attn(inputs, positions, table, last=gives)
                 positions = positions[here - gives :]
+                if mm_mask is not None:
+                    mm_mask = mm_mask[here - gives :]
                 if was is None:
                     lead = here - gives
                     hidden = hidden[lead:]
@@ -3516,21 +3596,23 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                 push is not None and i + 1 < end and not self._stage_boundary(i)
                 and layers[i + 1].engram is None and i + 1 not in self._v41_cut_within
             ):
+                if mm_mask is not None:
+                    raise RuntimeError("VLLM_V41_VISION cannot run inside captured push_hc6 graphs")
                 y = (
                     six_rows.partials(layer.ffn, inputs)
                     if envs.VLLM_V41_SETTLE6
                     else layer.ffn.experts.forward_partials(inputs, layer.ffn.gate(inputs))
                 )
             elif self._v41_asks is not None:
-                chosen = layer.ffn.routes(inputs, opens)
+                chosen = layer.ffn.routes(inputs, opens, is_mm=mm_mask)
                 self._v41_asks(i, inputs, chosen)
                 yield Progress(done, pieces)  # the step's other chunks say what they want, too
                 y = layer.ffn.routed_to(inputs, chosen)
                 chosen = None
             elif opens:
-                y = layer.ffn(inputs, opens=True)
+                y = layer.ffn(inputs, opens=True, is_mm=mm_mask)
             else:
-                y = layer.ffn(inputs)
+                y = layer.ffn(inputs, is_mm=mm_mask)
             if early is not None and 2 * i + 1 >= early_from:
                 early.output(y[rows.part], ffn_mix)
             if let_go:
@@ -3730,7 +3812,11 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
                 hidden, y, mix[1], mix[2], mix[0], block.ffn_norm.weight,
                 block.hc_ffn_fn, block.hc_ffn_scale, block.hc_ffn_base,
             )
-            y = block.ffn(inputs, opens=True) if opens else block.ffn(inputs)
+            y = (
+                block.ffn(inputs, opens=True, is_mm=self._v41_is_mm)
+                if opens
+                else block.ffn(inputs, is_mm=self._v41_is_mm)
+            )
             if following is not None:
                 own = _OWN_INPUTS and following.attn.reads_own_rows(rows.tokens)
                 into = rows.own_transition if own else rows.transition
@@ -4005,6 +4091,11 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
         first row is the begin-of-text token at position 0."""
         self._v41_opens_text = opens
 
+    def is_mm_bind(self, mask: torch.Tensor | None) -> None:
+        """VLLM_V41_VISION, the runner, around one forward: bool [tokens] mask
+        of image positions (routing uses bias_vl, Engram masks them out)."""
+        self._v41_is_mm = mask
+
     def _ratio2_states(self):
         for i in range(self.start_layer, self.end_layer):
             compressor = getattr(self.layers[i].attn, "compressor", None)
@@ -4088,7 +4179,7 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
             self.v41_slots.bind(slot)
             self.commit(accepted_counts[row : row + 1])
 
-    def restore_prefix(self, cached, prompt_ids):
+    def restore_prefix(self, cached, prompt_ids, mm_features=None):
         """Rewind per-sequence device state to a same-session prefix hit.
 
         The scheduler only admits hits that continue the last executed
@@ -4134,7 +4225,26 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
         if self.stage.is_first:
             assert self.hash_state is not None
             device = self.hash_state.history.device
-            tail = [prompt_ids[i] if i >= 0 else -1 for i in range(cached - 3, cached)]
+            hf_config = self.vllm_config.model_config.hf_config
+            image_token_id = (
+                getattr(hf_config, "image_token_id", None)
+                if envs.VLLM_V41_VISION
+                else None
+            )
+
+            def _is_mm_pos(pos: int) -> bool:
+                if mm_features:
+                    for feat in mm_features:
+                        span = feat.mm_position
+                        if span.offset <= pos < span.offset + span.length:
+                            return True
+                    return False
+                return image_token_id is not None and prompt_ids[pos] == image_token_id
+
+            tail = [
+                prompt_ids[i] if (i >= 0 and not _is_mm_pos(i)) else -1
+                for i in range(cached - 3, cached)
+            ]
             ids = torch.tensor(
                 [max(t, 0) for t in tail], dtype=torch.long, device=device
             )
@@ -4165,8 +4275,22 @@ class DeepseekV41Model(nn.Module, EagleModelMixin):
         return (max_tokens - before).clamp_min(0)
 
 
-class DeepseekV41ForCausalLM(nn.Module, SupportsEagle3, SupportsPP):
+@MULTIMODAL_REGISTRY.register_processor(
+    DeepseekV41MultiModalProcessor,
+    info=DeepseekV41ProcessingInfo,
+    dummy_inputs=DeepseekV41DummyInputsBuilder,
+)
+class DeepseekV41ForCausalLM(nn.Module, SupportsEagle3, SupportsPP, SupportsMultiModal):
     v41_multi_seq_slots = 0
+
+    @classmethod
+    def get_placeholder_str(cls, modality: str, i: int) -> str | None:
+        if modality == "image":
+            return IMAGE_PLACEHOLDER
+        raise ValueError(f"DeepSeek-V4.1 only supports image modality, got {modality!r}")
+
+    def get_language_model(self):
+        return self
 
     def __init__(self, *, vllm_config, prefix=""):
         super().__init__()
@@ -4242,11 +4366,41 @@ class DeepseekV41ForCausalLM(nn.Module, SupportsEagle3, SupportsPP):
         else:
             self.lm_head = PPMissingLayer()
         self.logits_processor = LogitsProcessor(c.vocab_size)
+        self.vision_tower: DeepseekV41VisionTower | None = None
         if v41_multi_seq:
             self.v41_multi_seq_slots = s.max_num_seqs
 
-    def embed_input_ids(self, input_ids):
-        return self.model.embed_tokens(input_ids)
+    def embed_multimodal(self, **kwargs: object) -> list[torch.Tensor]:
+        if self.vision_tower is None:
+            raise RuntimeError("VLLM_V41_VISION is not loaded on this rank")
+        pixel_values = kwargs.get("pixel_values")
+        image_grid_hw = kwargs.get("image_grid_hw")
+        if pixel_values is None or image_grid_hw is None:
+            return []
+        return self.vision_tower.encode_batch(
+            pixel_values=pixel_values,  # type: ignore[arg-type]
+            image_grid_hw=image_grid_hw,  # type: ignore[arg-type]
+        )
+
+    def embed_input_ids(
+        self,
+        input_ids: torch.Tensor,
+        multimodal_embeddings=None,
+        *,
+        is_multimodal: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        inputs_embeds = self.model.embed_tokens(input_ids)
+        if multimodal_embeddings is None or len(multimodal_embeddings) == 0:
+            return inputs_embeds
+        if is_multimodal is None:
+            raise ValueError("DeepSeek-V4.1 embed_input_ids requires is_multimodal when merging embeddings")
+        moved = [
+            t.to(device=inputs_embeds.device, dtype=inputs_embeds.dtype, non_blocking=False)
+            for t in multimodal_embeddings
+        ]
+        return _merge_multimodal_embeddings(
+            inputs_embeds, moved, is_multimodal.to(device=inputs_embeds.device)
+        )
 
     def forward(
         self, input_ids, positions, intermediate_tensors=None, inputs_embeds=None
@@ -4414,6 +4568,44 @@ class DeepseekV41ForCausalLM(nn.Module, SupportsEagle3, SupportsPP):
             )
         return loaded
 
+    def _load_vision_sidecar(self) -> None:
+        """Load per-layer bias_vl onto GPU (60 KiB total) and CPU ViT on TP rank 0."""
+        path = envs.VLLM_V41_VISION
+        if not path:
+            return
+        if get_pp_group().world_size != 1:
+            raise ValueError(
+                "VLLM_V41_VISION currently requires pipeline_parallel_size=1"
+            )
+        layer_indices = list(range(self.model.replica_start, self.model.end_layer))
+        device = self.model.layers[self.model.start_layer].ffn.gate.bias.device
+        bias_vl_map = load_bias_vl(
+            path,
+            layer_indices,
+            self.config.n_routed_experts,
+            device=device,
+        )
+        for i in layer_indices:
+            self.model.layers[i].ffn.gate.bias_vl = bias_vl_map[i]
+        if self.model.stage.is_first:
+            hf_config = self.model.vllm_config.model_config.hf_config
+            vcfg = V41VisionConfig.from_hf_config(hf_config)
+            if vcfg is None:
+                raise RuntimeError(
+                    "VLLM_V41_VISION is set but model_config.hf_config has no vision_config"
+                )
+            self.vision_tower = DeepseekV41VisionTower(
+                vcfg,
+                path,
+                rank=get_tensor_model_parallel_rank(),
+                tp_size=get_tensor_model_parallel_world_size(),
+            )
+        logger.info(
+            "VLLM_V41_VISION active: loaded %d bias_vl tensors (%.1f KiB VRAM); CPU ViT on TP rank 0",
+            len(layer_indices),
+            sum(t.numel() * t.element_size() for t in bias_vl_map.values()) / 1024.0,
+        )
+
     def prepare_loaded_linear_weights(self):
         if envs.VLLM_V41_GATE_BF16 == "1":
             for module in self.modules():
@@ -4422,6 +4614,8 @@ class DeepseekV41ForCausalLM(nn.Module, SupportsEagle3, SupportsPP):
                     # Only when exact: routes stay those of the FP32 gate.
                     if torch.equal(narrow.float(), module.weight.data):
                         module.weight.data = narrow
+        if envs.VLLM_V41_VISION:
+            self._load_vision_sidecar()
         if _TURN_GATE:
             self._check_turn_gate()
         non_bos_guard.bind(self.model)
@@ -4495,8 +4689,8 @@ class DeepseekV41ForCausalLM(nn.Module, SupportsEagle3, SupportsPP):
     def pp_before_forward(self, req_ids, num_computed):
         self.model.pp_before_forward(req_ids, num_computed)
 
-    def restore_prefix(self, cached, prompt_ids):
-        self.model.restore_prefix(cached, prompt_ids)
+    def restore_prefix(self, cached, prompt_ids, mm_features=None):
+        self.model.restore_prefix(cached, prompt_ids, mm_features=mm_features)
 
     def prefill_skip_bind(self, skip):
         self.model.prefill_skip_bind(skip)
@@ -4506,6 +4700,9 @@ class DeepseekV41ForCausalLM(nn.Module, SupportsEagle3, SupportsPP):
 
     def opens_text_bind(self, opens):
         self.model.opens_text_bind(opens)
+
+    def is_mm_bind(self, mask):
+        self.model.is_mm_bind(mask)
 
     def stateful_output_budget(self, max_tokens, prompt_tokens):
         return self.model.output_budget(max_tokens, prompt_tokens)

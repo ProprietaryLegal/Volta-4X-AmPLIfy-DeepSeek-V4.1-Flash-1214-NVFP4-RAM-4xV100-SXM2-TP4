@@ -1930,6 +1930,7 @@ async def parse_chat_messages_async(
         if kept is not None and (known := kept.made(msg)) is not None:
             conversation.extend(known)
             continue
+        mm_before = sum(len(v) for v in mm_tracker._items_by_modality.values()) if kept is not None else 0
         sub_messages = _parse_chat_message_content(
             msg,
             mm_tracker,
@@ -1944,7 +1945,9 @@ async def parse_chat_messages_async(
 
         conversation.extend(sub_messages)
         if kept is not None:
-            fresh.append((msg, sub_messages))
+            mm_after = sum(len(v) for v in mm_tracker._items_by_modality.values())
+            if mm_after == mm_before:
+                fresh.append((msg, sub_messages))
 
     if kept is None:
         _postprocess_messages(conversation)

@@ -100,21 +100,107 @@ def encode_1214_with_marks(prompt, tokenizer):
     return ids, marks
 
 
-def _text_only(value):
+_IMAGE_BLOCK_TYPES = frozenset(("image", "image_url", "input_image", "image_pil"))
+
+
+def _has_image_blocks(value) -> bool:
     if isinstance(value, list):
         for block in value:
-            if block.get("type") not in ("text", "tool_result"):
-                raise ValueError("V4.1 first profile admits text and tool results only")
-            _text_only(block.get("content", block.get("text")))
+            if isinstance(block, dict):
+                if block.get("type") in _IMAGE_BLOCK_TYPES:
+                    return True
+                if _has_image_blocks(block.get("content")):
+                    return True
+    return False
+
+
+def _validate_content(value, *, allow_images: bool = False):
+    allowed = (
+        ("text", "tool_result", "image", "image_url", "input_image", "image_pil")
+        if allow_images
+        else ("text", "tool_result")
+    )
+    if isinstance(value, list):
+        for block in value:
+            if not isinstance(block, dict):
+                continue
+            btype = block.get("type")
+            if btype not in allowed:
+                raise ValueError(
+                    "V4.1 vision profile admits text, image, and tool results only"
+                    if allow_images
+                    else "V4.1 first profile admits text and tool results only"
+                )
+            if btype in ("text", "tool_result"):
+                _validate_content(
+                    block.get("content", block.get("text")),
+                    allow_images=allow_images,
+                )
     elif isinstance(value, str) and (
-        "<｜deepseek_image｜>" in value or "<image>" in value
+        "<｜deepseek_image｜>" in value or (not allow_images and "<image>" in value)
     ):
-        raise ValueError("V4.1 first profile does not admit image inputs")
+        raise ValueError(
+            "User text must not contain image special token '<｜deepseek_image｜>'; "
+            "pass images as image content blocks"
+            if allow_images
+            else "V4.1 first profile does not admit image inputs"
+        )
+
+
+def _text_only(value):
+    _validate_content(value, allow_images=False)
 
 
 def _text_only_message(message):
-    _text_only(message.get("content"))
-    _text_only(message.get("content_blocks"))
+    allow_images = bool(envs.VLLM_V41_VISION)
+    _validate_content(message.get("content"), allow_images=allow_images)
+    _validate_content(message.get("content_blocks"), allow_images=allow_images)
+
+
+def _normalize_vllm_image_blocks(value):
+    """Add synthetic url to bare vLLM {'type': 'image'} placeholders for encoding_1214."""
+    if not isinstance(value, list):
+        return value
+    changed = False
+    out = []
+    for block in value:
+        if isinstance(block, dict):
+            btype = block.get("type")
+            if btype in ("image", "input_image", "image_pil") and not any(
+                block.get(k) for k in ("source", "url", "data")
+            ):
+                out.append({"type": "image", "url": "vllm://mm"})
+                changed = True
+                continue
+            if btype == "tool_result" and isinstance(block.get("content"), list):
+                inner = _normalize_vllm_image_blocks(block["content"])
+                if inner is not block["content"]:
+                    nb = dict(block)
+                    nb["content"] = inner
+                    out.append(nb)
+                    changed = True
+                    continue
+        out.append(block)
+    return out if changed else value
+
+
+def _normalize_vllm_images_in_messages(messages):
+    out = []
+    for msg in messages:
+        c = msg.get("content")
+        cb = msg.get("content_blocks")
+        nc = _normalize_vllm_image_blocks(c) if isinstance(c, list) else c
+        ncb = _normalize_vllm_image_blocks(cb) if isinstance(cb, list) else cb
+        if nc is not c or ncb is not cb:
+            nm = dict(msg)
+            if nc is not c:
+                nm["content"] = nc
+            if ncb is not cb:
+                nm["content_blocks"] = ncb
+            out.append(nm)
+        else:
+            out.append(msg)
+    return out
 
 
 def _without_header(prompt):
@@ -130,10 +216,17 @@ def get_deepseek_v41_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
     class _DeepseekV41Tokenizer(tokenizer.__class__):  # type: ignore
         def apply_chat_template(self, messages, tools=None, **kwargs):
             conversation = kwargs.get("conversation", messages)
+            allow_images = bool(envs.VLLM_V41_VISION)
+            has_images = allow_images and any(
+                _has_image_blocks(m.get("content")) or _has_image_blocks(m.get("content_blocks"))
+                for m in conversation
+            )
             # the lean encoder never changes the messages; only the list itself gets a system message below
             lean = FRONT_LEAN and ENCODING_1214
             conversation = list(conversation) if lean else copy.deepcopy(conversation)
-            kept = KEPT_CHAT and tools and kwargs.get("drop_thinking", True)
+            if has_images:
+                conversation = _normalize_vllm_images_in_messages(conversation)
+            kept = KEPT_CHAT and tools and kwargs.get("drop_thinking", True) and not has_images
             if not kept:
                 for message in conversation:
                     _text_only_message(message)

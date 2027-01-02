@@ -72,6 +72,7 @@ from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
 from vllm.v1.worker.gpu.buffer_utils import async_copy_to_gpu
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
+from vllm.v1.worker.gpu.mm.encoder_runner import EncoderRunner
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.gpu.states import RequestState
@@ -198,6 +199,63 @@ class V41AttnMetadata(ModelSpecificAttnMetadata):
         return {"is_prefilling": self.is_prefilling[:num_reqs]}
 
 
+class V41CpuEncoderRunner(EncoderRunner):
+    """Zero-VRAM EncoderRunner for DeepSeek-V4.1 CPU-offloaded vision.
+
+    Differs from ``EncoderRunner`` in two ways:
+    1. Allocates NO permanent GPU ``inputs_embeds`` buffer (saves 40 MiB/card).
+    2. Batches multimodal kwargs on CPU so ViT execution runs on rank-0 CPU and
+       cached encoder outputs stay in host RAM as FP16 tensors.
+    """
+
+    def __init__(
+        self,
+        model: Any,
+        max_num_tokens: int,
+        hidden_size: int,
+        encoder_cache: EncoderCache,
+        dtype: torch.dtype,
+        device: torch.device,
+        max_batch_size: int = 0,
+    ):
+        self.model = model
+        self.max_num_tokens = max_num_tokens
+        self.hidden_size = hidden_size
+        self.encoder_cache = encoder_cache
+        self.dtype = dtype
+        self.device = device
+        self.max_batch_size = max_batch_size
+        self.inputs_embeds = None  # type: ignore[assignment]
+
+    @torch.inference_mode()
+    def execute_mm_encoder(self, mm_kwargs):
+        from vllm.multimodal.utils import group_and_batch_mm_kwargs
+        from vllm.v1.worker.utils import sanity_check_mm_encoder_outputs
+
+        encoder_outputs: list[torch.Tensor] = []
+        for _modality, num_items, mm_kwargs_batch in group_and_batch_mm_kwargs(
+            mm_kwargs,
+            device=torch.device("cpu"),
+            pin_memory=False,
+            max_batch_size=self.max_batch_size,
+        ):
+            batch_outputs = self.model.embed_multimodal(**mm_kwargs_batch)
+            sanity_check_mm_encoder_outputs(batch_outputs, expected_num_items=num_items)
+            encoder_outputs.extend(batch_outputs)
+        return encoder_outputs
+
+    @torch.inference_mode()
+    def get_inputs_embeds(
+        self,
+        input_ids: torch.Tensor,
+        mm_embeds: list[torch.Tensor],
+        is_mm_embed: torch.Tensor,
+    ) -> torch.Tensor:
+        return self.model.embed_input_ids(
+            input_ids, multimodal_embeddings=mm_embeds, is_multimodal=is_mm_embed
+        )
+
+
 class DeepseekV41ModelState(DefaultModelState):
     v41_multi_seq: bool = False
     # VLLM_V41_MULTI_ROWS: (slot, row) pairs for the next multi-row commit;
@@ -227,11 +285,31 @@ class DeepseekV41ModelState(DefaultModelState):
         encoder_cache: EncoderCache | None,
         device: torch.device,
     ):
-        super().__init__(vllm_config, model, encoder_cache, device)
-        if self.rope_state is not None or self.supports_mm_inputs:
+        # Pass encoder_cache=None to DefaultModelState so it never allocates a
+        # permanent 40 MiB GPU inputs_embeds buffer; install V41CpuEncoderRunner
+        # below when vision is enabled.
+        super().__init__(vllm_config, model, None, device)
+        if self.rope_state is not None:
             raise ValueError(
-                "DeepSeek-V4.1 under Model Runner V2 expects 1D positions and "
-                "text-only inputs; got M-RoPE or multimodal inputs."
+                "DeepSeek-V4.1 under Model Runner V2 expects 1D positions; got M-RoPE."
+            )
+        if encoder_cache is not None:
+            if not envs.VLLM_V41_VISION:
+                raise ValueError(
+                    "DeepSeek-V4.1 received multimodal encoder_cache without VLLM_V41_VISION."
+                )
+            self.supports_mm_inputs = True
+            self.encoder_cache = encoder_cache
+            self.encoder_runner = V41CpuEncoderRunner(
+                model=self.model,
+                max_num_tokens=self.max_num_tokens,
+                hidden_size=self.inputs_embeds_size,
+                encoder_cache=encoder_cache,
+                dtype=self.dtype,
+                device=self.device,
+                max_batch_size=getattr(
+                    self.model_config.multimodal_config, "mm_encoder_batch_size", 0
+                ),
             )
         if vllm_config.kernel_config.tp_prefill_overlap_min_tokens > 0:
             raise ValueError(
@@ -276,6 +354,12 @@ class DeepseekV41ModelState(DefaultModelState):
         self._opens_bind: Callable[[bool], None] | None = (
             language_model.opens_text_bind if envs.VLLM_V41_NON_BOS_GUARD else None
         )
+        self._is_mm_bind: Callable[[torch.Tensor | None], None] | None = (
+            getattr(language_model, "is_mm_bind", None)
+            if self.supports_mm_inputs
+            else None
+        )
+        self._v41_is_mm_next: torch.Tensor | None = None
         self._bos_first = np.zeros(self.max_num_reqs, dtype=np.bool_)
         self._last_rows = last_rows.rule()
         self._bind_last_rows: Callable[[last_rows.Cut | None], None] | None = None
@@ -378,7 +462,9 @@ class DeepseekV41ModelState(DefaultModelState):
             # the prompt plus any outputs of a resumed request.
             assert new_req_data.prefill_token_ids is not None
             self._restore_prefix(
-                new_req_data.num_computed_tokens, new_req_data.prefill_token_ids
+                new_req_data.num_computed_tokens,
+                new_req_data.prefill_token_ids,
+                mm_features=new_req_data.mm_features,
             )
             if worker is not None:
                 # VLLM_V41_STORE_DUMP: the start event, before the first forward.
@@ -569,6 +655,7 @@ class DeepseekV41ModelState(DefaultModelState):
             ),
             self._ahead_step(input_batch, cudagraph_mode, for_capture),
             self._opening(input_batch, req_states, cudagraph_mode, for_capture),
+            self._mm_mask_bound(input_batch, cudagraph_mode, for_capture),
         ):
             yield
         if not self._snapshot_hit or input_batch.is_dummy_batch or for_capture or for_shadow:
@@ -609,6 +696,95 @@ class DeepseekV41ModelState(DefaultModelState):
         assert self._ring_tracks is not None
         start, prompt = int(input_batch.num_computed_tokens_np[0]), int(req_states.prompt_len.np[int(input_batch.idx_mapping_np[0])])
         run.bind(sweep.Step(slots.current, start, prompt, rows, self._ring_tracks[slots.current].cuts(start, rows, prompt)))
+
+    def prepare_dummy_inputs(self, num_reqs: int, num_tokens: int) -> dict[str, Any]:
+        # CUDA graphs stay pure input_ids (0 VRAM overhead, unchanged decode graphs).
+        return {}
+
+    def has_mm_tokens(self, scheduler_output: Any, req_states: RequestState) -> bool:
+        """Whether this step schedules encoder work or overlaps any image span."""
+        if not self.supports_mm_inputs:
+            return False
+        if scheduler_output.scheduled_encoder_inputs:
+            return True
+        for req_id, num_sched in scheduler_output.num_scheduled_tokens.items():
+            feats = self.encoder_cache.mm_features.get(req_id)
+            if not feats:
+                continue
+            idx = req_states.req_id_to_index[req_id]
+            start = int(req_states.num_computed_tokens_np[idx])
+            prefill_len = int(req_states.prefill_len.np[idx])
+            if start >= prefill_len:
+                continue
+            end = min(start + int(num_sched), prefill_len)
+            for feat in feats:
+                pos = feat.mm_position
+                if pos.offset < end and pos.offset + pos.length > start:
+                    return True
+        return False
+
+    def get_mm_embeddings(
+        self,
+        scheduled_encoder_inputs: dict[str, list[int]],
+        input_batch: InputBatch,
+        req_states: RequestState,
+    ) -> torch.Tensor | None:
+        self._v41_is_mm_next = None
+        if not self.supports_mm_inputs or input_batch.is_dummy_batch:
+            return None
+        mm_hashes, mm_kwargs = self.encoder_runner.prepare_mm_inputs(
+            scheduled_encoder_inputs
+        )
+        if mm_kwargs:
+            encoder_outputs = self.encoder_runner.execute_mm_encoder(mm_kwargs)
+            self.encoder_cache.encoder_outputs.update(
+                zip(mm_hashes, encoder_outputs, strict=True)
+            )
+        prefill_lens = req_states.prefill_len.np[input_batch.idx_mapping_np]
+        computed_prefill_lens = req_states.num_computed_prefill_tokens[
+            input_batch.idx_mapping_np
+        ]
+        if not (computed_prefill_lens < prefill_lens).any():
+            return None
+        mm_embeds, is_mm_embed = self.encoder_runner.gather_mm_embeddings(
+            input_batch.req_ids,
+            input_batch.num_tokens,
+            input_batch.num_scheduled_tokens,
+            input_batch.query_start_loc_np,
+            prefill_lens,
+            computed_prefill_lens,
+        )
+        if not mm_embeds:
+            return None
+        if input_batch.num_tokens != input_batch.num_tokens_after_padding:
+            raise RuntimeError(
+                f"VLLM_V41_VISION: multimodal step padded from {input_batch.num_tokens} "
+                f"to {input_batch.num_tokens_after_padding} tokens"
+            )
+        self._v41_is_mm_next = is_mm_embed.to(device=self.device, non_blocking=False)
+        input_ids_unpadded = input_batch.input_ids[: input_batch.num_tokens]
+        return self.encoder_runner.get_inputs_embeds(
+            input_ids_unpadded, mm_embeds, is_mm_embed
+        )
+
+    @contextmanager
+    def _mm_mask_bound(
+        self,
+        input_batch: InputBatch,
+        cudagraph_mode: CUDAGraphMode,
+        for_capture: bool,
+    ) -> Iterator[None]:
+        mask, self._v41_is_mm_next = self._v41_is_mm_next, None
+        if self._is_mm_bind is None or for_capture or input_batch.is_dummy_batch:
+            yield
+            return
+        if mask is not None and cudagraph_mode != CUDAGraphMode.NONE:
+            raise RuntimeError("VLLM_V41_VISION: multimodal tokens cannot run in a CUDA graph")
+        self._is_mm_bind(mask)
+        try:
+            yield
+        finally:
+            self._is_mm_bind(None)
 
     def opens_text(self, indices: list[int], req_states: RequestState) -> bool:
         """VLLM_V41_NON_BOS_GUARD: whether row 0 of a step of these requests is the

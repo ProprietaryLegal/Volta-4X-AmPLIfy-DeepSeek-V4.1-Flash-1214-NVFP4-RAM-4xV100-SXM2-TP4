@@ -100,20 +100,21 @@ class Chosen(NamedTuple):
     experts: Tensor
 
 
-def first_row_opened(moe: V41MoE, x: Tensor) -> Chosen:
+def first_row_opened(moe: V41MoE, x: Tensor, is_mm: Tensor | None = None) -> Chosen:
     """The routes of a guarded layer in the step that begins a text: row 0 takes its published route, the others the closed one.
-    Every row is routed twice, so that row 0 comes from the launch it takes without the switch."""
+    Every row is routed twice, so that row 0 comes from the launch it takes without the switch.
+    When ``is_mm`` is provided, image rows take unmodified ``gate.bias_vl`` while non-BOS text rows take the closed bias."""
     logits, top_k = moe.gate(x), moe.experts.top_k
-    published = moe._route(x, logits, top_k, True, moe.published_bias)
-    routed = moe._route(x, logits, top_k, True)
+    published = moe._route(x, logits, top_k, True, moe.published_bias, is_mm=is_mm)
+    routed = moe._route(x, logits, top_k, True, is_mm=is_mm)
     for rows, own in zip(routed, published, strict=True):
         rows[:1] = own[:1]
     return Chosen(*routed)
 
 
-def open_first_row(moe: V41MoE, x: Tensor) -> Tensor:
+def open_first_row(moe: V41MoE, x: Tensor, is_mm: Tensor | None = None) -> Tensor:
     """A guarded layer in the step that begins a text."""
-    moe.routed = first_row_opened(moe, x)
+    moe.routed = first_row_opened(moe, x, is_mm=is_mm)
     try:
         return moe.forward(x)
     finally:

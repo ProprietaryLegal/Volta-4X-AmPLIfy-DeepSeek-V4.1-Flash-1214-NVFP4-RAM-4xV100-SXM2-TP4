@@ -40,6 +40,10 @@ tool-call-parser: deepseek_v41
 # chat_template_kwargs {"thinking": false} or reasoning_effort.
 reasoning-parser: deepseek_v4
 default-chat-template-kwargs: '{"thinking": true}'
+# Vision tower runs on CPU RAM (0 MiB VRAM), so override SM70's image=1 GPU-ViT default.
+limit-mm-per-prompt:
+  image: 16
+  video: 0
 model-loader-extra-config:
   engram_path: "@MODEL_DIR@/engram.json"
 speculative-config:

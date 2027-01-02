@@ -41,6 +41,11 @@ if ! [ -f "$MODEL_DIR/complete" ]; then
     convert dense8.py "$CHECKPOINT_DIR" "$MODEL_DIR/DeepSeek-V4.1-Flash-1214-dense8.safetensors"
   fi
 
+  if [ -f "$CHECKPOINT_DIR/model-00001-of-00048.safetensors" ] && ! [ -f "$MODEL_DIR/DeepSeek-V4.1-Flash-1214-vision.safetensors" ]; then
+    say "the vision tower and VL routing biases, a few seconds"
+    convert vision.py "$CHECKPOINT_DIR" "$MODEL_DIR/DeepSeek-V4.1-Flash-1214-vision.safetensors"
+  fi
+
   # A download that was broken off can have brought the small lists without the large files they speak of.
   if ! [ -f "$MODEL_DIR/experts/manifest.json" ] || [ "$(compgen -G "$MODEL_DIR/experts/L*-hot.bin" | wc -l)" != 160 ]; then
     # A process needs about 1 GB of memory and one core. Stopped halfway, it goes on with the layer it was at.

@@ -77,6 +77,8 @@ def _prune(
 def _route(
     logits,
     bias,
+    bias_vl,
+    is_mm,
     probs,
     ids,
     E: tl.constexpr,
@@ -88,6 +90,7 @@ def _route(
     MIN_W: tl.constexpr = 0.0,
     MIN_K: tl.constexpr = 3,
     ORIG: tl.constexpr = False,
+    HAS_VL: tl.constexpr = False,
 ):
     t = tl.program_id(0)
     e = tl.arange(0, BLOCK)
@@ -96,7 +99,16 @@ def _route(
     # softplus as in torch (threshold 20), then sqrt.
     soft = tl.where(g > 20.0, g, tl.log(1.0 + tl.exp(tl.minimum(g, 20.0))))
     score = tl.sqrt(soft)
-    key = tl.where(valid, score + tl.load(bias + e, valid, 0.0), float("-inf"))
+    if HAS_VL:
+        use_vl = tl.load(is_mm + t) != 0
+        b = tl.where(
+            use_vl,
+            tl.load(bias_vl + e, valid, 0.0),
+            tl.load(bias + e, valid, 0.0),
+        )
+    else:
+        b = tl.load(bias + e, valid, 0.0)
+    key = tl.where(valid, score + b, float("-inf"))
     k = tl.arange(0, 8)
     chosen = tl.zeros((8,), tl.int32)
     values = tl.zeros((8,), tl.float32)
@@ -119,6 +131,8 @@ def _route(
 def _route_fast(
     logits,
     bias,
+    bias_vl,
+    is_mm,
     probs,
     ids,
     E: tl.constexpr,
@@ -130,6 +144,7 @@ def _route_fast(
     MIN_W: tl.constexpr = 0.0,
     MIN_K: tl.constexpr = 3,
     ORIG: tl.constexpr = False,
+    HAS_VL: tl.constexpr = False,
 ):
     # _route with each pick's (max key, lowest index on ties) taken by one
     # int64 max: high word = the key's order-preserving int32, low word =
@@ -142,7 +157,16 @@ def _route_fast(
     g = tl.load(logits + t * E + e, valid, 0.0)
     soft = tl.where(g > 20.0, g, tl.log(1.0 + tl.exp(tl.minimum(g, 20.0))))
     score = tl.sqrt(soft)
-    key = tl.where(valid, score + tl.load(bias + e, valid, 0.0), float("-inf"))
+    if HAS_VL:
+        use_vl = tl.load(is_mm + t) != 0
+        b = tl.where(
+            use_vl,
+            tl.load(bias_vl + e, valid, 0.0),
+            tl.load(bias + e, valid, 0.0),
+        )
+    else:
+        b = tl.load(bias + e, valid, 0.0)
+    key = tl.where(valid, score + b, float("-inf"))
     bits = key.to(tl.int32, bitcast=True)
     ordered = tl.where(bits >= 0, bits, bits ^ 0x7FFFFFFF)
     packed = (ordered.to(tl.int64) << 32) | (BLOCK - 1 - e).to(tl.int64)
@@ -228,16 +252,52 @@ def _live_pick6(logits, bias, tokens, drafts, probs, ids, DEAD: tl.constexpr):
     tl.store(ids + t * 6 + k, chosen, k < 6)
 
 
-def route_topk(logits, bias, top_k=6, scale=1.5, prune=None, fast=None, live=None, into=None):
+def route_topk(
+    logits,
+    bias,
+    top_k=6,
+    scale=1.5,
+    prune=None,
+    fast=None,
+    live=None,
+    into=None,
+    bias_vl=None,
+    is_mm=None,
+):
     """`prune`: an expert_topp.Rule applied to every row, or None.
 
     `fast` (default VLLM_V41_ROUTE_FAST) returns int32 ids from _route_fast.
     `live`: a live_rows.LiveRows, for the target's six-row steps, or None.
     `into`: contiguous FP32 weights and int32 ids [tokens, top_k] to write, or None for new ones.
+    `bias_vl`, `is_mm`: optional FP32 [experts] vision routing bias and bool [tokens] image mask.
     """
     tokens, experts = logits.shape
     if logits.dtype != torch.float32 or bias.dtype != torch.float32 or top_k > 8:
         raise ValueError("V4.1 fused routing requires FP32 logits/bias, top_k<=8")
+    has_vl = is_mm is not None and bias_vl is not None
+    if is_mm is not None and bias_vl is None:
+        raise ValueError("V4.1 VL routing received is_mm without bias_vl")
+    if has_vl:
+        if (
+            bias_vl.dtype != torch.float32
+            or bias_vl.shape != (experts,)
+            or bias_vl.device != logits.device
+        ):
+            raise ValueError(
+                f"V4.1 VL bias_vl must be FP32 [{experts}] on {logits.device}, "
+                f"got {bias_vl.dtype} {list(bias_vl.shape)} on {bias_vl.device}"
+            )
+        if (
+            is_mm.dtype != torch.bool
+            or is_mm.shape != (tokens,)
+            or is_mm.device != logits.device
+        ):
+            raise ValueError(
+                f"V4.1 VL is_mm must be bool [{tokens}] on {logits.device}, "
+                f"got {is_mm.dtype} {list(is_mm.shape)} on {is_mm.device}"
+            )
+        bias_vl = bias_vl.contiguous()
+        is_mm = is_mm.contiguous()
     fast = _FAST if fast is None else fast
     id_type = torch.int32 if fast else torch.int64
     if into is None:
@@ -249,7 +309,8 @@ def route_topk(logits, bias, top_k=6, scale=1.5, prune=None, fast=None, live=Non
             if given.shape != (tokens, top_k) or given.dtype != dtype or not given.is_contiguous() or given.device != logits.device:
                 raise ValueError(f"the routes' place must be contiguous {dtype} {[tokens, top_k]} on {logits.device}, got {given.dtype} {list(given.shape)}")
     if (
-        _ROUTE6
+        not has_vl
+        and _ROUTE6
         and fast
         and tokens == 6
         and experts == 384
@@ -270,13 +331,15 @@ def route_topk(logits, bias, top_k=6, scale=1.5, prune=None, fast=None, live=Non
                 logits.contiguous(), bias, live.input_ids, live.drafts, probs, ids,
                 DEAD=live.dead, num_warps=4,
             )
-    elif live is not None and tokens == 6:
+    elif live is not None and tokens == 6 and not has_vl:
         raise ValueError("VLLM_V41_LIVE_ROWS needs VLLM_V41_ROUTE6 and ROUTE_FAST")
     elif tokens:
         kernel = _route_fast if fast else _route
         kernel[(tokens,)](
             logits.contiguous(),
             bias,
+            bias_vl if has_vl else bias,
+            is_mm if has_vl else bias,
             probs,
             ids,
             E=experts,
@@ -288,6 +351,7 @@ def route_topk(logits, bias, top_k=6, scale=1.5, prune=None, fast=None, live=Non
             MIN_W=0.0 if prune is None else float(prune.min_w),
             MIN_K=3 if prune is None else int(prune.min_k),
             ORIG=prune is not None and prune.renorm == "orig",
+            HAS_VL=has_vl,
             num_warps=_FAST_WARPS if fast else 4,
         )
     return probs, ids

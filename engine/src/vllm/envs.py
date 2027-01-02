@@ -158,6 +158,10 @@ if TYPE_CHECKING:
     VLLM_V41_DOWN_Q5: bool = False
     VLLM_V41_DOWN_WIDE: bool = False
     VLLM_V41_DENSE8: str = ""
+    VLLM_V41_VISION: str = ""
+    VLLM_V41_VISION_THREADS: int = 0
+    VLLM_V41_VISION_DTYPE: str = "auto"
+    VLLM_V41_VISION_CPUS: str = ""
     VLLM_V41_SLIM_ATTEND6: bool = False
     VLLM_V41_SLIM_SETTLE6: bool = False
     VLLM_V41_SLIM_ROUTE6: bool = False
@@ -3261,6 +3265,46 @@ environment_variables: dict[str, Callable[[], Any]] = {
         effective_default="",
         automatic_conditions=(),
         acceleration_paths=("DeepSeek V4.1 V100 kernels",),
+        user_visible=False,
+    ),
+    "VLLM_V41_VISION": env_var(
+        lambda: os.getenv("VLLM_V41_VISION", ""),
+        description="Path to DeepSeek-V4.1-Flash-1214-vision.safetensors (built by convert/vision.py). Enables native CPU-offloaded DeepSeek-V4.1 ViT, image aligner, span delimiters, and per-layer ffn.gate.bias_vl VL routing.",
+        category="experimental",
+        declared_default="",
+        effective_default="",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 native vision",),
+        user_visible=False,
+    ),
+    "VLLM_V41_VISION_THREADS": env_var(
+        lambda: int(os.getenv("VLLM_V41_VISION_THREADS", "0")),
+        description="Number of CPU threads for the rank-0 DeepSeek-V4.1 CPU ViT encoder (0 = auto from free server physical cores).",
+        category="experimental",
+        declared_default="0",
+        effective_default="0",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 native vision",),
+        user_visible=False,
+    ),
+    "VLLM_V41_VISION_DTYPE": env_var(
+        lambda: env_with_choices("VLLM_V41_VISION_DTYPE", "auto", ["auto", "fp32", "bf16"])(),
+        description="Compute dtype for the CPU-offloaded DeepSeek-V4.1 ViT ('auto', 'fp32', or 'bf16').",
+        category="experimental",
+        declared_default="auto",
+        effective_default="auto",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 native vision",),
+        user_visible=False,
+    ),
+    "VLLM_V41_VISION_CPUS": env_var(
+        lambda: os.getenv("VLLM_V41_VISION_CPUS", ""),
+        description="Optional explicit CPU list (e.g. '16-25,38-50') for the rank-0 CPU ViT worker thread; empty derives free server cores automatically.",
+        category="experimental",
+        declared_default="",
+        effective_default="",
+        automatic_conditions=(),
+        acceleration_paths=("DeepSeek V4.1 native vision",),
         user_visible=False,
     ),
     "VLLM_V41_WIDE6": env_var(

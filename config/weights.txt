@@ -1,5 +1,6 @@
 # The model files the conversion reads: repository, revision, path there, name here, bytes, sha256.
-# Not fetched because nothing here reads it: the vision tower (model-00001) of the checkpoint.
+# model-00001 holds the vision patch embed, final norm, and aligner weights (used by convert/vision.py).
+LibertAIDAI/DeepSeek-V4.1-Flash-1214-NVFP4 cfb4d6faf18e4cd5738649c5b4e941d691ef8f79 model-00001-of-00048.safetensors model-00001-of-00048.safetensors 148030120 2505272cd42ada55b0fd4d182af2e4e1919c14f320e15aacbca8f187ed1b5c09
 LibertAIDAI/DeepSeek-V4.1-Flash-1214-NVFP4 cfb4d6faf18e4cd5738649c5b4e941d691ef8f79 model-00002-of-00048.safetensors model-00002-of-00048.safetensors 1323858304 e63d3ee9d311ea9e2743deb1f497eafa01c414f360eb811e91e4204e91f6a0f5
 LibertAIDAI/DeepSeek-V4.1-Flash-1214-NVFP4 cfb4d6faf18e4cd5738649c5b4e941d691ef8f79 model-00003-of-00048.safetensors model-00003-of-00048.safetensors 7840377512 cf0b190cde74fbe3ef9eb0a44a0c21009743199cad7e3ac01043030e94097019
 LibertAIDAI/DeepSeek-V4.1-Flash-1214-NVFP4 cfb4d6faf18e4cd5738649c5b4e941d691ef8f79 model-00004-of-00048.safetensors model-00004-of-00048.safetensors 7840377512 6a7df663b0b0cf93aaa125809032aabb0b7ca988101eb0bd2091bddfcbaf00da

@@ -272,7 +272,7 @@ class KVCacheManager:
         return stats
 
     # V4.1 window rings hold only the last executed sequence's recent rows.
-    _v41_last: tuple[list[int], int] | None = None
+    _v41_last: tuple[list[int], int, tuple[tuple[int, int, str], ...]] | None = None
     # VLLM_V41_MULTI_SEQ: one session record per device-state slot instead
     # (set by the scheduler; v41_multi_seq.py).
     v41_multi_seq_slots: "V41SlotTable | None" = None
@@ -283,8 +283,16 @@ class KVCacheManager:
         last = self._v41_last
         if last is None or hit % 2:
             return False
-        tokens, processed = last
+        tokens, processed, saved_mm = last
         if not processed - _V41_RING_REACH <= hit <= processed:
+            return False
+        req_mm = tuple(
+            (f.mm_position.offset, f.mm_position.length, f.identifier)
+            for f in (getattr(request, "mm_features", None) or ())
+            if f.mm_position.offset < hit
+        )
+        saved_before = tuple(item for item in saved_mm if item[0] < hit)
+        if req_mm != saved_before or any(o + length > hit for o, length, _ in req_mm):
             return False
         return list(request.all_token_ids)[:hit] == tokens[:hit]
 
@@ -959,6 +967,10 @@ class KVCacheManager:
                 self._v41_last = (
                     list(request.all_token_ids),
                     request.num_computed_tokens,
+                    tuple(
+                        (f.mm_position.offset, f.mm_position.length, f.identifier)
+                        for f in (getattr(request, "mm_features", None) or ())
+                    ),
                 )
         self.coordinator.free(request.request_id)
         if self.resting is not None and slots is not None:
